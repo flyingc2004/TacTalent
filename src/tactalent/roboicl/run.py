@@ -37,6 +37,15 @@ def write(path, value):
 
 def preflight(args):
     spec = binding(args.benchmark, args.task, args.variant)
+    if args.benchmark == "TouchMemBench":
+        from tactalent.benchmarks.touchmembench import profile
+
+        if args.backend != "smoke" or args.reference or args.evaluation_case:
+            raise ValueError("TouchMemBench is smoke-only, without references or evaluation cases")
+        if getattr(args, "icl_mode", None) == "vision":
+            raise ValueError("This smoke check requires all native tactile sensors")
+        profile.check_installation(spec)
+        protocol_sha256(spec)
     args.icl_mode = resolve_mode(spec, getattr(args, "icl_mode", None))
     reference = None
     if args.reference:
@@ -120,6 +129,8 @@ def run(args, spec, reference):
     app = task = model = checkpoints = None
     icl_mode = resolve_mode(spec, getattr(args, "icl_mode", None))
     started = time.monotonic()
+    touchmem = spec["benchmark"] == "TouchMemBench"
+    standalone = touchmem and spec["standalone_gym"]
     result = {
         "status": "error",
         "benchmark": spec["benchmark"],
@@ -127,7 +138,7 @@ def run(args, spec, reference):
         "variant": spec["variant"],
         "seed": args.seed,
         "backend": args.backend,
-        "method": "official_roboicl_native_binding",
+        "method": "touchmem_local_smoke" if touchmem else "official_roboicl_native_binding",
         "upstream": identity(),
         "icl_mode": icl_mode,
     }
@@ -138,6 +149,18 @@ def run(args, spec, reference):
     result["evaluation_case"] = reviewed_case
     phase = "initialization"
     try:
+        if touchmem:
+            result.update(formal_evaluation=False, api_calls=0, native_success=None)
+            if args.backend != "smoke" or reference is not None:
+                raise ValueError("Only smoke without a reference is supported for TouchMemBench")
+        if standalone:
+            from tactalent.benchmarks.touchmembench import blind, piano, profile
+
+            gym = {profile.BLIND: blind, profile.PIANO: piano}[spec["task"]]
+            app, task, observation = gym.create(output, spec, args.seed, args.kit_args)
+            phase = "execution"
+            result.update(gym.probe(task, spec, observation, output, write))
+            return 0
         app, task = create(
             output, args.seed, "eval", args.kit_args, spec, evaluation_case=evaluation_case
         )
@@ -148,6 +171,10 @@ def run(args, spec, reference):
         controller = Controller(task, repeat)
         calibration = verify(task, spec)
         state, images = read(task, spec, icl_mode)
+        if touchmem:
+            from tactalent.benchmarks.touchmembench.adapter import check_frames, diagnostics
+
+            check_frames(images, spec)
         initial_native_steps = int(task.take_action_cnt)
         initial_physics_steps = int(task.step_count)
         maximum = command_budget(task, repeat)
@@ -180,6 +207,8 @@ def run(args, spec, reference):
             "panel_size_wh": list(panel(images, spec["cameras"], icl_mode, spec)[0].size),
             "protocol_sha256": protocol_sha256(spec),
         }
+        if touchmem:
+            runtime.update(diagnostics(task, spec))
         if reference:
             runtime["demonstration_contract"] = reference["demonstration_contract"]
             runtime["predict_horizon"] = runtime["execute_horizon"] = validate_reference_horizon(
@@ -187,7 +216,7 @@ def run(args, spec, reference):
             )
             runtime["reference_sha256"] = hashlib.sha256(args.reference.read_bytes()).hexdigest()
             (output / "reference.snapshot.json").write_bytes(args.reference.read_bytes())
-        if "evaluation_rules" in task.metadata:
+        if not touchmem and "evaluation_rules" in task.metadata:
             rules = dict(task.metadata["evaluation_rules"])
             runtime["evaluation_rules"] = rules
             result["evaluation_rules"] = rules
@@ -203,6 +232,8 @@ def run(args, spec, reference):
 
             for name, img in images.items():
                 Image.fromarray(img).save(output / ("initial_" + name + ".png"))
+            if touchmem:
+                panel(images, spec["cameras"], icl_mode, spec)[0].save(output / "initial_panel.png")
             checkpoints.save()
             receipts = []
             # An observed-state hold and a 0.2 mm IK probe; no model/API call.
@@ -238,6 +269,12 @@ def run(args, spec, reference):
                 )
             if not receipts:
                 raise RuntimeError("Native reset left no executable action")
+            if touchmem:
+                check_frames(images, spec)
+                if len(receipts) != 2 or int(task.step_count) - initial_physics_steps != 2 * repeat:
+                    raise RuntimeError("Incomplete hold/IK probe or wrong physics cadence")
+                if native_stopped(task, controller.last_result):
+                    raise RuntimeError("Native task terminated during the smoke probe")
             checkpoints.save()
             write(output / "smoke_receipts.json", receipts)
             result.update(
@@ -337,7 +374,7 @@ def run(args, spec, reference):
                 formal_evaluation=True,
             )
         result.update(
-            native_success=bool(task.eval_success),
+            native_success=None if touchmem else bool(task.eval_success),
             native_steps=int(task.take_action_cnt),
             policy_native_action_delta=int(task.take_action_cnt) - initial_native_steps,
             policy_physics_step_delta=int(task.step_count) - initial_physics_steps,
@@ -345,7 +382,7 @@ def run(args, spec, reference):
         if hasattr(task, "_get_gear_pair_turn_result"):
             result["geometry"] = task._get_gear_pair_turn_result()
         # Native task metrics are written only to evaluation output, never to Model.
-        if hasattr(task, "metadata"):
+        if not touchmem and hasattr(task, "metadata"):
             result["native_diagnostics"] = {
                 k: task.metadata[k]
                 for k in ("success_diagnostics", "early_stop", "physical_result")
@@ -371,13 +408,13 @@ def run(args, spec, reference):
                 reported_tokens=model.reported_tokens,
                 trace_dir=str(model.episode_dir),
             )
-        if task is not None:
+        if task is not None and not standalone:
             result["native_steps"] = int(task.take_action_cnt)
             try:
                 task.clean_cache(mean_steps=task.cfg.step_lim, result=result["status"])
             except Exception as exc:
                 result["cleanup_error"] = str(exc)
-        if task is not None and "evaluation_rules" in getattr(task, "metadata", {}):
+        if not touchmem and task is not None and "evaluation_rules" in getattr(task, "metadata", {}):
             result["evaluation_rules"] = dict(task.metadata["evaluation_rules"])
             result["success_contract"] = task.metadata.get("success_contract")
             # Cleanup finalizes incomplete lifecycles; record the final verdict.
@@ -408,7 +445,7 @@ def run(args, spec, reference):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--benchmark", choices=["UniVTAC", "OpenViTac"], default="OpenViTac")
+    p.add_argument("--benchmark", choices=["UniVTAC", "OpenViTac", "TouchMemBench"], default="OpenViTac")
     p.add_argument("--task", default="turn_gear_pair")
     p.add_argument("--variant")
     p.add_argument("--evaluation-case", help="Reviewed full-evaluation condition ID")
@@ -416,12 +453,17 @@ def main():
     p.add_argument("--output", type=Path)
     p.add_argument("--seed", type=int, default=1000000)
     p.add_argument("--kit_args", default="")
-    p.add_argument("--icl-mode", choices=ICL_MODES, help="Default: benchmark vision_tactile")
+    p.add_argument("--icl-mode", choices=(*ICL_MODES, "tactile_only"), help="Default: task sensor mode")
     p.add_argument("--backend", choices=["live", "smoke"], default="live")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--list", action="store_true")
     a = p.parse_args()
     if a.list:
+        if a.benchmark == "TouchMemBench":
+            from tactalent.benchmarks.touchmembench import profile
+
+            print(json.dumps(list(profile.TASKS), indent=2))
+            return
         print(json.dumps(all_bindings(), indent=2))
         return
     spec, reference = preflight(a)

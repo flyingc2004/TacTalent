@@ -27,19 +27,21 @@ def main(argv=None):
     if not argv or argv[0] in ("-h", "--help"):
         parser.print_help()
         print("\nCommands:")
-        print("  list          List the 19 supported tasks")
+        print("  list          List official tasks, or use list --benchmark TouchMemBench for smoke")
         for name, (description, _) in COMMANDS.items():
             print(f"  {name:13} {description}")
         return
     selected = parser.parse_args(argv[:1]).command
     if selected == "list":
-        if argv[1:]:
-            parser.error("list takes no arguments")
         from .roboicl.benchmarks import profile
 
-        for benchmark in ("UniVTAC", "OpenViTac"):
+        listing = argparse.ArgumentParser(prog="tactalent list")
+        listing.add_argument("--benchmark", choices=["UniVTAC", "OpenViTac", "TouchMemBench"])
+        bench = listing.parse_args(argv[1:]).benchmark
+        for benchmark in ([bench] if bench else ("UniVTAC", "OpenViTac")):
             owner = profile(benchmark)
-            print(f"{benchmark} ({len(owner.TASKS)} tasks)")
+            suffix = " (smoke only)" if benchmark == "TouchMemBench" else ""
+            print(f"{benchmark} ({len(owner.TASKS)} tasks){suffix}")
             for task in owner.TASKS:
                 print(f"  {task}")
         return

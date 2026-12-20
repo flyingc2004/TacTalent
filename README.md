@@ -16,6 +16,8 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
+This fork also provides [model-free TouchMem-Bench smoke checks for eight tasks](docs/touchmem.md), separate from the official evaluations below.
+
 TacTalent shows that GPT-6 Astra can **directly understand and use visuotactile images for contact-rich manipulation**, without task-specific training. Across **8 UniVTAC tasks** and **11 OpenViTac tasks**, we investigate its ability to interpret tactile cues, adjust actions using contact feedback, and exploit subtle visual cues when touch is absent.
 
 We use [RoboICL](https://github.com/Mosi-AI/RoboICL) as the few-shot closed-loop control framework. This repository provides benchmark integrations, demonstration preparation, evaluation scripts and rollout-review tools.

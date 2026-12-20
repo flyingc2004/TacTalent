@@ -5,9 +5,9 @@ from pathlib import Path
 
 
 def profile(benchmark):
-    modules = {"UniVTAC": "univtac", "OpenViTac": "openvitac"}
+    modules = {"UniVTAC": "univtac", "OpenViTac": "openvitac", "TouchMemBench": "touchmembench"}
     if benchmark not in modules:
-        raise ValueError("Benchmark must be UniVTAC or OpenViTac")
+        raise ValueError(f"Unknown benchmark: {benchmark}")
     return importlib.import_module("tactalent.benchmarks." + modules[benchmark] + ".profile")
 
 
@@ -26,6 +26,8 @@ def all_bindings():
 
 
 def native_source_paths(spec):
+    if spec["benchmark"] == "TouchMemBench":
+        return profile(spec["benchmark"]).sources(spec)
     root = Path(spec["root"])
     return [
         root / "envs" / (spec["native_task"] + ".py"),

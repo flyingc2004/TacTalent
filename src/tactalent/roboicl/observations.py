@@ -11,7 +11,17 @@ ICL_MODES = ("vision", "vision_tactile")
 TACTILE_NAMES = ("tactile_left", "tactile_right")
 
 
+def _tactile_names(spec):
+    if spec and "tactile_fingers" in spec:
+        return tuple("tactile_" + finger for finger in spec["tactile_fingers"])
+    return TACTILE_NAMES
+
+
 def resolve_mode(spec, mode=None):
+    if spec.get("benchmark") == "TouchMemBench" and not spec["cameras"]:
+        if mode not in (None, "tactile_only"):
+            raise ValueError("Blind box allows tactile_only, without scene images")
+        return "tactile_only"
     mode = profile(spec["benchmark"]).DEFAULT_ICL_MODE if mode is None else mode
     if mode not in ICL_MODES:
         raise ValueError(f"Unknown ICL mode: {mode!r}")
@@ -20,7 +30,7 @@ def resolve_mode(spec, mode=None):
 
 def image_names(spec, mode=None):
     mode = resolve_mode(spec, mode)
-    return tuple(spec["cameras"]) + (TACTILE_NAMES if mode == "vision_tactile" else ())
+    return tuple(spec["cameras"]) + (_tactile_names(spec) if mode != "vision" else ())
 
 
 def input_contract(spec, mode=None):
@@ -30,7 +40,7 @@ def input_contract(spec, mode=None):
         icl_mode=mode,
         image_names=list(image_names(spec, mode)),
         tactile_field=(
-            profile(spec["benchmark"]).TACTILE_FIELD if mode == "vision_tactile" else None
+            profile(spec["benchmark"]).TACTILE_FIELD if mode != "vision" else None
         ),
         crop=False,
         resize=False,
@@ -63,6 +73,11 @@ def native_images(observation, spec, mode=None):
 
     mode = resolve_mode(spec, mode)
     images = {name: _rgb(observation["observation"][name]["rgb"], name) for name in spec["cameras"]}
+    if mode != "vision" and spec.get("standalone_gym"):
+        # Standalone Gym tasks publish each gel by finger, including a single index.
+        for finger in spec["tactile_fingers"]:
+            images["tactile_" + finger] = _rgb(observation["tactile"][finger]["rgb"], finger)
+        return images
     if mode == "vision_tactile":
         group = observation["tactile"]
         for side in ("left", "right"):
@@ -74,9 +89,15 @@ def native_images(observation, spec, mode=None):
 
 def panel(images, cameras, mode="vision", spec=None):
     cameras = tuple(cameras)
-    if cameras not in (("head",), ("head", "wrist")) or mode not in ICL_MODES:
+    touch_only = mode == "tactile_only" and spec is not None and not cameras
+    if touch_only:
+        resolve_mode(spec, mode)
+    elif cameras not in (("head",), ("head", "wrist")) or mode not in ICL_MODES:
         raise ValueError("Unreviewed RGB cameras or ICL mode")
-    names = cameras + (TACTILE_NAMES if mode == "vision_tactile" else ())
+    touch = _tactile_names(spec) if mode in ("vision_tactile", "tactile_only") else ()
+    names = cameras + touch
+    if spec and spec.get("benchmark") == "TouchMemBench" and cameras != tuple(spec["cameras"]):
+        raise ValueError("Unexpected scene cameras for TouchMem-Bench")
     if set(images) != set(names):
         raise ValueError("Images must exactly match the task-authorized ICL sensors")
     if mode == "vision_tactile" and spec is None:
@@ -93,19 +114,20 @@ def panel(images, cameras, mode="vision", spec=None):
             if value.dtype != np.uint8 or value.ndim != 3 or value.shape[-1] != 3:
                 raise ValueError("Expected uint8 native RGB")
             picture = Image.fromarray(value)
-        sizes = (
-            profile(spec["benchmark"]).TACTILE_SIZE_WH
-            if name in TACTILE_NAMES
-            else ((480, 270), (640, 360))
-        )
+        if spec and spec.get("benchmark") == "TouchMemBench":
+            sizes = (tuple(spec["tactile_size_wh" if name in touch else "camera_size_wh"]),)
+        elif name in touch:
+            sizes = profile(spec["benchmark"]).TACTILE_SIZE_WH
+        else:
+            sizes = ((480, 270), (640, 360))
         if picture.mode != "RGB" or picture.size not in sizes:
             raise ValueError(f"Unexpected native raster for {name}: {picture.size}, {picture.mode}")
         pictures[name] = picture
-    if len({pictures[name].size for name in cameras}) != 1:
+    if cameras and len({pictures[name].size for name in cameras}) != 1:
         raise ValueError("RGB camera rasters must match within one observation")
-    if mode == "vision_tactile" and pictures["tactile_left"].size != pictures["tactile_right"].size:
+    if len({pictures[name].size for name in touch}) > 1:
         raise ValueError("Left/right tactile rasters must match")
-    rows = [cameras] + ([TACTILE_NAMES] if mode == "vision_tactile" else [])
+    rows = ([cameras] if cameras else []) + ([touch] if touch else [])
     width = max(sum(pictures[name].width for name in row) for row in rows)
     height = sum(max(pictures[name].height for name in row) for row in rows)
     canvas = Image.new("RGB", (width, height))
@@ -131,6 +153,10 @@ def encoded_panel(images, cameras, mode="vision", spec=None):
 
 def allowed_panel_sizes(spec, mode=None):
     mode = resolve_mode(spec, mode)
+    if spec.get("benchmark") == "TouchMemBench":
+        w, h = spec["camera_size_wh"] if spec["cameras"] else (0, 0)
+        tw, th = spec["tactile_size_wh"] if mode != "vision" else (0, 0)
+        return {(max(w * len(spec["cameras"]), tw * len(_tactile_names(spec))), h + th)}
     rgb = [(w * len(spec["cameras"]), h) for w, h in ((480, 270), (640, 360))]
     if mode == "vision":
         return set(rgb)

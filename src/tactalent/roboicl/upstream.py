@@ -61,7 +61,9 @@ def protocol_sha256(spec=None):
     ]
     owner = "benchmarks/" + spec["benchmark"].lower()
     names.append(owner + "/profile.py")
-    if spec["benchmark"] == "UniVTAC":
+    if spec["benchmark"] == "TouchMemBench":
+        names += [owner + "/adapter.py", owner + "/blind.py", owner + "/piano.py", "runtime.py"]
+    elif spec["benchmark"] == "UniVTAC":
         names += [owner + "/paths.py", owner + "/sources.py", owner + "/provenance.py"]
     else:
         names += [owner + "/recordings.py", owner + "/scene_seed.py"]
@@ -77,7 +79,10 @@ def protocol_sha256(spec=None):
                 "official_runtime": verify_vendor(),
                 "binding": files,
                 "task": spec,
-                "training_calibration": authored(spec, training=True),
+                # Smoke has no training split. Check the live mount after construction.
+                "training_calibration": (
+                    None if spec["benchmark"] == "TouchMemBench" else authored(spec, training=True)
+                ),
             },
             sort_keys=True,
         ).encode()

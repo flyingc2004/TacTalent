@@ -16,24 +16,35 @@ def benchmark_name(arguments, default="OpenViTac"):
             selected = arguments[index + 1]
         elif argument.startswith("--benchmark="):
             selected = argument.split("=", 1)[1]
-    if selected not in ("UniVTAC", "OpenViTac"):
-        raise ValueError("Benchmark must be UniVTAC or OpenViTac")
+    if selected not in ("UniVTAC", "OpenViTac", "TouchMemBench"):
+        raise ValueError(f"Unknown benchmark: {selected}")
     return selected
 
 
-def child_environment(benchmark, gpu, *, environment=None):
+def child_environment(benchmark, gpu, *, environment=None, task=None):
     env = dict(os.environ if environment is None else environment)
-    name = "ASTRA_UNIVTAC_ROOT" if benchmark == "UniVTAC" else "ASTRA_OPENVITAC_ROOT"
-    if not env.get(name):
-        raise ValueError("Set " + name + " to the benchmark installation")
-    root = Path(env[name]).expanduser().resolve()
+    if benchmark == "TouchMemBench":
+        from .benchmarks.touchmembench.profile import roots
+
+        root, tacex = roots(task, env)
+        env.update(GPU_ID=str(gpu), EGL_DEVICE_ID=str(gpu), LIVESTREAM="0", HEADLESS="1")
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            env.pop(name, None)
+            env.pop(name.lower(), None)
+        env.pop("ASTRA_API_KEY", None)
+    else:
+        name = "ASTRA_UNIVTAC_ROOT" if benchmark == "UniVTAC" else "ASTRA_OPENVITAC_ROOT"
+        if not env.get(name):
+            raise ValueError("Set " + name + " to the benchmark installation")
+        root = Path(env[name]).expanduser().resolve()
+        tacex = root / "third_party/TacEx"
     if not root.is_dir():
         raise ValueError("Benchmark installation does not exist: " + str(root))
     from .paths import PACKAGE_ROOT
 
     paths = [PACKAGE_ROOT.parent, root]
     paths += [
-        root / "third_party/TacEx/source" / name
+        tacex / "source" / name
         for name in ("tacex", "tacex_assets", "tacex_tasks", "tacex_uipc")
     ]
     paths += [p for p in env.get("ASTRA_EXTRA_PYTHONPATH", "").split(os.pathsep) if p]
@@ -54,13 +65,28 @@ def launch(command, arguments):
         runpy.run_module(module, run_name="__main__")
         return
     benchmark = benchmark_name(arguments)
+    if benchmark == "TouchMemBench" and command == "eval" and "--list" in arguments:
+        from .benchmarks.touchmembench.profile import TASKS
+        import json
+
+        print(json.dumps(list(TASKS), indent=2))
+        return
     if command == "collect" and benchmark != "OpenViTac":
         raise ValueError("Use released training recordings for UniVTAC reference preparation")
     gpu_text = os.environ.get("GPU_ID", "0")
     if not gpu_text.isascii() or not gpu_text.isdecimal() or len(gpu_text) > 3:
         raise ValueError("GPU_ID must be an integer in [0, 999]")
     gpu = int(gpu_text)
-    root, env = child_environment(benchmark, gpu)
+    task = None
+    if benchmark == "TouchMemBench":
+        import argparse
+
+        route = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        route.add_argument("--task", required=True)
+        route.add_argument("--backend", required=True, choices=["smoke"])
+        selected, _ = route.parse_known_args(arguments)
+        task = selected.task
+    root, env = child_environment(benchmark, gpu, task=task)
     cmd = [sys.executable, "-B", "-c", BOOTSTRAP.format(module=module)]
     if any(arg in ("--dry-run", "--list") for arg in arguments):
         raise SystemExit(subprocess.call([*cmd, *arguments], env=env))
@@ -92,6 +118,14 @@ def launch(command, arguments):
         )
         if any(char.isdigit() for char in running):
             raise RuntimeError("Select an idle GPU")
+        if benchmark == "TouchMemBench":
+            uuid = subprocess.check_output(
+                ["nvidia-smi", f"--id={gpu}", "--query-gpu=uuid", "--format=csv,noheader"],
+                text=True,
+            ).strip()
+            if not uuid.startswith("GPU-") or len(uuid.splitlines()) != 1:
+                raise RuntimeError("Expected a single physical GPU UUID")
+            env["CUDA_VISIBLE_DEVICES"] = uuid
         if subprocess.check_output(["ss", "-H", "-ltn", f"sport = :{port}"], text=True).strip():
             raise RuntimeError("Simulator port occupied")
         kit = (

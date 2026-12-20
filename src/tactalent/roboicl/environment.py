@@ -52,11 +52,17 @@ def configure_evaluation_budget(cfg, spec, mode):
 
 def create(output, seed, mode, kit_args="", spec=None, evaluation_case=None):
     spec = spec or binding()
-    from isaaclab.app import AppLauncher
+    touchmem = spec["benchmark"] == "TouchMemBench"
+    if touchmem:
+        from tactalent.benchmarks.touchmembench import adapter, profile as touch_profile
 
-    app = AppLauncher(
-        dict(headless=True, enable_cameras=True, livestream=2, device="cuda:0", kit_args=kit_args)
-    ).app
+        app = adapter.launch(kit_args)
+    else:
+        from isaaclab.app import AppLauncher
+
+        app = AppLauncher(
+            dict(headless=True, enable_cameras=True, livestream=2, device="cuda:0", kit_args=kit_args)
+        ).app
     task = None
     try:
         import yaml
@@ -76,7 +82,10 @@ def create(output, seed, mode, kit_args="", spec=None, evaluation_case=None):
         settings = yaml.safe_load(settings_path.read_text())
         from .native_settings import apply_settings
 
-        apply_settings(cfg, settings, benchmark=spec["benchmark"], mode=mode)
+        if touchmem:
+            adapter.configure(cfg, settings, spec, output, seed)
+        else:
+            apply_settings(cfg, settings, benchmark=spec["benchmark"], mode=mode)
         if spec["benchmark"] == "OpenViTac":
             from isaaclab.sim import RenderCfg
 
@@ -112,6 +121,8 @@ def create(output, seed, mode, kit_args="", spec=None, evaluation_case=None):
 
         configure_camera_geometry(cfg, spec["cameras"])
         cls = presentation_task_class(module.Task)
+        if touchmem and spec["task"] == touch_profile.MATCH:
+            cls = adapter.compact_scene(cls, cfg, seed)
         if spec["benchmark"] == "OpenViTac" and spec["task"] == "grasp_fragile_chip":
             from .openvitac_chip import task_class
 
@@ -125,11 +136,22 @@ def create(output, seed, mode, kit_args="", spec=None, evaluation_case=None):
 
             cls = seeded_task_class(cls, seed)
         task = cls(cfg, mode=mode)
+        if touchmem:
+            if spec["task"] == "tension_strap":
+                adapter.attach_strap_start(task)
+            # The force task constructors restore collection frequencies.
+            task.cfg.save_frequency = task.cfg.video_frequency = 0
         # Native constructors set their own budgets; apply reviewed eval caps afterwards.
         configure_evaluation_budget(task.cfg, spec, mode)
         task._roboicl_binding = spec
         task._roboicl_evaluation_case = reviewed_case
-        if spec["benchmark"] == "UniVTAC":
+        if touchmem:
+            task.reset(seed=seed)
+            if not task.plan_success:
+                raise RuntimeError("Native pre-move failed")
+            if not task.instruction:
+                task.instruction = touch_profile.INSTRUCTION_FALLBACKS[spec["task"]]
+        elif spec["benchmark"] == "UniVTAC":
             from tactalent.benchmarks.cameras import task_instructions
 
             instructions, origin = task_instructions(Path(spec["root"]), spec["task"])

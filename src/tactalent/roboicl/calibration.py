@@ -73,7 +73,12 @@ def verify(task, spec=None):
     T[:3, :3] = R
     T[:3, 3] = geometry["pos_w"]
     K = _array(cam.data.intrinsic_matrices)[0]
-    fixed = authored(spec)
+    if spec and spec["benchmark"] == "TouchMemBench":
+        from tactalent.benchmarks.touchmembench.adapter import head_mount
+
+        fixed = head_mount(task)
+    else:
+        fixed = authored(spec)
     return verified_geometry(fixed, T, K)
 
 

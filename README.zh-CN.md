@@ -16,6 +16,8 @@
 
 [English](README.md) · **简体中文**
 
+本分支另提供 [TouchMem-Bench 八项任务的无模型接入检查](docs/touchmem.md)，与下方官方评测分开统计。
+
 TacTalent 展示了 GPT-6 Astra **无需任务专用训练，即可直接理解视触觉图像，并利用其中的接触信息完成接触密集型操作**。我们在 **UniVTAC 的 8 项任务**与 **OpenViTac 的 11 项任务**上，研究其触觉线索理解、基于接触反馈的动作调整，以及缺少触觉时对细微视觉线索的利用能力。
 
 我们采用 [RoboICL](https://github.com/Mosi-AI/RoboICL) 作为少样本闭环控制框架。本仓库提供 benchmark 接口、示范准备、评测脚本与操作记录审阅工具。
