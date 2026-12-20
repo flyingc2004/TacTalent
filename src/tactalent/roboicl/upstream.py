@@ -62,7 +62,8 @@ def protocol_sha256(spec=None):
     owner = "benchmarks/" + spec["benchmark"].lower()
     names.append(owner + "/profile.py")
     if spec["benchmark"] == "TouchMemBench":
-        names += [owner + "/adapter.py", owner + "/blind.py", owner + "/piano.py", "runtime.py"]
+        names += [owner + "/adapter.py", owner + "/blind.py", owner + "/piano.py",
+                  owner + "/direct.py", "runtime.py"]
     elif spec["benchmark"] == "UniVTAC":
         names += [owner + "/paths.py", owner + "/sources.py", owner + "/provenance.py"]
     else:

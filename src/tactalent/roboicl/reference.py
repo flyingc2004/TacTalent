@@ -19,11 +19,11 @@ from .observations import encoded_panel, resolve_mode, input_contract, image_nam
 
 
 def pair_url(images, cameras=None, icl_mode="vision", spec=None):
-    return encoded_panel(images, tuple(cameras or images.keys()), icl_mode, spec)[0]
+    return encoded_panel(images, tuple(images.keys() if cameras is None else cameras), icl_mode, spec)[0]
 
 
 def observation(state, images, step, source, cameras=None, icl_mode="vision", spec=None):
-    url, layout = encoded_panel(images, tuple(cameras or images.keys()), icl_mode, spec)
+    url, layout = encoded_panel(images, tuple(images.keys() if cameras is None else cameras), icl_mode, spec)
     return {
         "role": "user",
         "content": [

@@ -100,7 +100,7 @@ def test_no_unreviewed_live_or_extra_tasks(roots):
         with pytest.raises(ValueError):
             profile.binding(task)
     args = NS(benchmark=profile.NAME, task="weight_classify", variant=None, backend="live")
-    with pytest.raises(ValueError, match="smoke-only"):
+    with pytest.raises(ValueError, match="supports smoke and direct"):
         run.preflight(args)
     with pytest.raises(ValueError, match="tactile_only"):
         observations.resolve_mode(profile.binding(profile.BLIND), "vision_tactile")
@@ -297,3 +297,222 @@ def test_smoke_artifacts_are_not_formal_results(roots, tmp_path, monkeypatch, na
     assert result["commands"] == 2
     assert (args.output / "initial_panel.png").is_file()
     assert len(json.loads((args.output / "smoke_receipts.json").read_text())) == 2
+
+
+def test_direct_admission(roots, monkeypatch):
+    _, env = runtime.child_environment(
+        profile.NAME, 2, task="weight_classify", backend="direct",
+        environment=dict(roots, ASTRA_API_KEY="test-only", https_proxy="proxy",
+                         HTTP_PROXY="proxy", ASTRA_API_PROXY_URL="proxy"),
+    )
+    assert env["ASTRA_API_KEY"] == "test-only" and env["ASTRA_NETWORK_MODE"] == "direct"
+    assert not {"HTTP_PROXY", "https_proxy", "ASTRA_API_PROXY_URL"} & env.keys()
+    args = NS(benchmark=profile.NAME, task="weight_classify", variant=None, backend="direct",
+              reference=None, evaluation_case=None, seed=1000000, max_requests=0, dry_run=True)
+    with pytest.raises(ValueError, match="positive"):
+        run.preflight(args)
+    args.max_requests = 2
+    args.reference = "forbidden"
+    with pytest.raises(ValueError, match="references"):
+        run.preflight(args)
+    args.reference, args.dry_run = None, False
+    monkeypatch.delenv("ASTRA_API_KEY", raising=False)
+    monkeypatch.setenv("ASTRA_API_ENDPOINT", "https://example.invalid/v1/responses")
+    with pytest.raises(ValueError, match="KEY"):
+        run.preflight(args)
+
+
+@pytest.fixture
+def responses(monkeypatch):
+    import urllib.request
+    from io import BytesIO
+
+    for key in ("ASTRA_NETWORK_MODE", "ASTRA_HARNESS_CONFIG", "ASTRA_REASONING_EFFORT",
+                "ASTRA_LOG_DIR", "ASTRA_ENDPOINT", "ASTRA_OMIT_MAX_OUTPUT_TOKENS",
+                "ASTRA_DEMO_MANIFEST", "ASTRA_API_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ASTRA_STREAM", "1")
+    monkeypatch.setenv("ASTRA_API_KEY", "offline-only-key")
+    monkeypatch.setenv("ASTRA_API_ENDPOINT", "https://example.invalid/v1/responses")
+    wire = NS(payloads=[], rows=[])
+
+    def respond(request, timeout):
+        assert request.full_url == "https://example.invalid/v1/responses"
+        payload = json.loads(request.data)
+        wire.payloads.append(payload)
+        rows = wire.rows.pop(0)
+        call = dict(type="function_call", name="act", call_id=f"c{len(wire.payloads)}",
+                    arguments=json.dumps(dict(actions=rows, execution_note="probe")))
+        reply = dict(output=[call], status="completed", usage=dict(input_tokens=7, output_tokens=3))
+        if len(wire.payloads) == 1:
+            assert payload["stream"]
+            event = dict(type="response.completed", response=reply)
+            stream = BytesIO(("data: " + json.dumps(event) + "\n\n").encode())
+            stream.headers = {"Content-Type": "text/event-stream"}
+            return stream
+        return BytesIO(json.dumps(reply).encode())
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: NS(open=respond))
+    return wire
+
+
+@pytest.mark.parametrize("name", list(profile.TASKS) + ["invalid", "rejection", "terminal"])
+def test_closed_loop(roots, tmp_path, monkeypatch, responses, name):
+    from tactalent.roboicl import calibration, controller
+    from tactalent.utils import storage
+
+    monkeypatch.setattr(storage, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(run, "protocol_sha256", lambda spec: "mock")
+    from tactalent.benchmarks.touchmembench import direct
+
+    monkeypatch.setattr(direct, "protocol_sha256", lambda spec: "mock")
+    monkeypatch.setattr(adapter, "diagnostics", lambda *_: {})
+    spec = profile.binding(name if name in profile.TASKS else "weight_classify")
+    h = profile.HORIZONS[spec["task"]]
+    args = NS(backend="direct", output=tmp_path / "out", seed=1000000, kit_args="", max_requests=2)
+    app = NS(close=lambda: None)
+    task = NS(close=lambda: None, clean_cache=lambda **kw: None, step_count=30,
+              eval_success=False, plan_success=True, take_action_cnt=0, metadata={"private": 99},
+              instruction=profile.INSTRUCTION_FALLBACKS[spec["task"]], check_early_stop=lambda: False,
+              cfg=NS(step_lim=spec["native_action_limit"], sim=NS(dt=1 / 120)))
+    executed = []
+    if spec["standalone_gym"]:
+        piano_task = name == profile.PIANO
+        task.cfg.action_repeat = 8 if piano_task else 2
+        task.cfg.physics_dt = spec["native_dt"]
+        if piano_task:
+            task.action_space = NS(low=[-.01, -.32, -.006, 0.], high=[.09, .26, .05, .5])
+            task.sequence = NS(as_dict=lambda: dict(notes=["E4"], dynamics=["heavy"],
+                                                    hold_seconds=[.12], private="secret"))
+            task._action_state = lambda: [0., -.09, .03, .01]
+            task.render = lambda: image(640, 960)
+            gym, observe, row = piano, piano_obs, [0., -.09, .03, .01]
+        else:
+            task.camera, task.finger_ids = None, [7, 8]
+            task.cfg.collect_all, task.cfg.target_class = False, "textured"
+            task.action_space = NS(low=[.3, -.45, .032, .008], high=[.7, .17, .65, .04])
+            gym, observe, row = blind, balls_obs, [.4, 0., .1, .04]
+
+        def step(command):
+            executed.append(command)
+            done = len(executed) == h + 1
+            task.step_count += 1 if done else task.cfg.action_repeat
+            return observe(), 8., done, False, dict(success=piano_task, private=99)
+
+        task.step = step
+        monkeypatch.setattr(gym, "create", lambda *_: (app, task, observe()))
+    else:
+        def read(*args):
+            state = dict(arm_joint_state=[0.] * 7, ee_joint_state=[.5], private=99,
+                         ee_pose=[.4, 0, .1 + len(executed) * .0005, 1, 0, 0, 0])
+            images = {c: image(270, 480) for c in spec["cameras"]}
+            images.update({t: image(240, 320) for t in observations.TACTILE_NAMES})
+            images["head"][:12, :12] = len(executed) * 10
+            return state, images
+
+        def apply(qpos, command):
+            executed.append(command)
+            task.step_count += 2
+            task.take_action_cnt += 1
+            task.eval_success = name == "terminal"
+            return True
+
+        def plan(command, limit):
+            if name == "rejection" and len(responses.payloads) == 1:
+                return None, {"reason": "IK rejected"}
+            return [0.] * 8, None
+
+        robot = NS(fk_audit={}, plan=plan, apply=apply, last_result={"private": 99},
+                   tracking=controller.tracking_receipt)
+        monkeypatch.setattr(run, "create", lambda *a, **k: (app, task))
+        monkeypatch.setattr(run, "read", read)
+        monkeypatch.setattr(calibration, "verify", lambda *_: dict(
+            shape=[270, 480, 3], intrinsic_matrix=np.eye(3).tolist(),
+            camera_to_environment=np.eye(4).tolist()))
+        monkeypatch.setattr(controller, "Controller", lambda *_: robot)
+        row = [0., 0., .001, 0., 0., 0., .5]
+    responses.rows = [[row] * h, [row] * h]
+    if name == "invalid":
+        responses.rows[0][-1] = [.5] * 7
+    assert run.run(args, spec, None) == 0
+    result = json.loads((args.output / "result.json").read_text())
+    assert not result["formal_evaluation"] and result["shots"] == 0
+    requests = responses.payloads
+    assert result["api_calls"] == len(requests) == (1 if name == "terminal" else 2)
+    assert result["reported_tokens"] == 10 * len(requests)
+    assert (args.output / "api_usage.json").exists()
+    assert result["commands"] == len(executed)
+    for payload in requests:
+        assert "private" not in json.dumps(payload)
+        assert "offline-only-key" not in json.dumps(payload)
+        assert payload["tool_choice"]["name"] == "act" and not payload["store"]
+        assert payload["model"] == "gpt-6-astra" and payload["reasoning"]["effort"] == "xhigh"
+        actions = payload["tools"][0]["parameters"]["properties"]["actions"]
+        assert actions["minItems"] == actions["maxItems"] == h
+        assert actions["items"]["maxItems"] == len(row)
+    if name == "terminal":
+        assert result["native_success"] and len(executed) == 1
+        return
+    receipt = next(m for m in requests[1]["input"] if m.get("type") == "function_call_output")
+    assert receipt["call_id"] == "c1"
+    if name in ("invalid", "rejection"):
+        assert len(executed) == h and json.loads(receipt["output"])["executed_steps"] == 0
+        return
+    assert json.loads(receipt["output"])["executed_steps"] == h
+    assert f'"observation_step": {h}' in requests[1]["input"][-1]["content"][0]["text"]
+    if spec["standalone_gym"]:
+        assert len(executed) == h + 1 and result["native_success"] is piano_task
+        assert result["policy_physics_step_delta"] == h * task.cfg.action_repeat + 1
+        if piano_task:
+            assert "E4" in json.dumps(requests[0]["input"])
+        else:
+            assert "head" not in json.dumps(requests[0]["input"])
+    else:
+        assert len(executed) == 2 * h
+        assert executed[h]["ee_pose"][2] == pytest.approx(.1 + h * .0005 + .001)
+        assert result["native_success"] is None and result["termination"] == "request_limit"
+        assert result["policy_physics_step_delta"] == 4 * h
+        assert (requests[0]["input"][-1]["content"][1]["image_url"]
+                != requests[1]["input"][-1]["content"][1]["image_url"])
+
+
+def test_direct_gym_bounds_and_feedback(roots, tmp_path, responses):
+    from tactalent.benchmarks.touchmembench.direct import DirectModel
+
+    space = NS(low=np.array([.3, -.45, .032, .008], np.float32),
+               high=np.array([.7, .17, .65, .04], np.float32))
+    spec = profile.binding(profile.BLIND)
+    model = DirectModel(spec, tmp_path, 1, space=space)
+    rows = [[.30, 0., .1, .04]] * profile.HORIZONS[profile.BLIND]
+    assert len(model._convert_tensor(rows, {})) == len(rows)
+    for bad in ([.2, 0., .1, .04], [.4, 0., .1, .05], [.4, np.nan, .1, .03],
+                [.4, 0., .1, True], [.4] * 7):
+        with pytest.raises(ValueError):
+            model._convert_tensor([*rows[:-1], bad], {})
+    images = observations.native_images(balls_obs(), spec)
+    with pytest.raises(ValueError, match="robot observation"):
+        model.update_native({"measured_pose": [0., np.inf, 0., 0.]}, images, 0, "goal", 12)
+    assert not responses.payloads
+
+
+def test_incomplete_response_dispatches_nothing(roots, tmp_path, monkeypatch, responses):
+    import urllib.request
+    from io import BytesIO
+    from tactalent.benchmarks.touchmembench.direct import DirectModel
+    from roboicl.policy.bounded_policy import RequestTransportError
+
+    def interrupted(request, timeout):
+        stream = BytesIO(b'data: {"type":"response.created"}\n\n')
+        stream.headers = {"Content-Type": "text/event-stream"}
+        return stream
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: NS(open=interrupted))
+    spec = profile.binding(profile.BLIND)
+    model = DirectModel(spec, tmp_path, 2, space=NS(
+        low=[.30, -.45, .032, .008], high=[.70, .17, .65, .04]))
+    images = observations.native_images(balls_obs(), spec)
+    model.update_native({"measured_pose": [.4, 0., .1, .04]}, images, 0, "goal", 12)
+    with pytest.raises(RequestTransportError):
+        model.get_action()
+    assert model.request_count == 1 and model.step == 0
+    assert not model.pending and not model.ledger and not model.decisions

@@ -21,7 +21,7 @@ def benchmark_name(arguments, default="OpenViTac"):
     return selected
 
 
-def child_environment(benchmark, gpu, *, environment=None, task=None):
+def child_environment(benchmark, gpu, *, environment=None, task=None, backend="smoke"):
     env = dict(os.environ if environment is None else environment)
     if benchmark == "TouchMemBench":
         from .benchmarks.touchmembench.profile import roots
@@ -31,7 +31,10 @@ def child_environment(benchmark, gpu, *, environment=None, task=None):
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
             env.pop(name, None)
             env.pop(name.lower(), None)
-        env.pop("ASTRA_API_KEY", None)
+        env.pop("ASTRA_API_PROXY_URL", None)
+        env["ASTRA_NETWORK_MODE"] = "direct"
+        if backend != "direct":
+            env.pop("ASTRA_API_KEY", None)
     else:
         name = "ASTRA_UNIVTAC_ROOT" if benchmark == "UniVTAC" else "ASTRA_OPENVITAC_ROOT"
         if not env.get(name):
@@ -78,15 +81,20 @@ def launch(command, arguments):
         raise ValueError("GPU_ID must be an integer in [0, 999]")
     gpu = int(gpu_text)
     task = None
+    backend = "smoke"
     if benchmark == "TouchMemBench":
         import argparse
 
         route = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         route.add_argument("--task", required=True)
-        route.add_argument("--backend", required=True, choices=["smoke"])
+        route.add_argument("--backend", required=True, choices=["smoke", "direct"])
         selected, _ = route.parse_known_args(arguments)
         task = selected.task
-    root, env = child_environment(benchmark, gpu, task=task)
+        if "--dry-run" not in arguments:
+            backend = selected.backend
+            if backend == "direct" and "GPU_ID" not in os.environ:
+                raise ValueError("Set GPU_ID to an idle physical GPU index")
+    root, env = child_environment(benchmark, gpu, task=task, backend=backend)
     cmd = [sys.executable, "-B", "-c", BOOTSTRAP.format(module=module)]
     if any(arg in ("--dry-run", "--list") for arg in arguments):
         raise SystemExit(subprocess.call([*cmd, *arguments], env=env))

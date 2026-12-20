@@ -37,13 +37,27 @@ def write(path, value):
 
 def preflight(args):
     spec = binding(args.benchmark, args.task, args.variant)
+    if args.backend == "direct" and args.benchmark != "TouchMemBench":
+        raise ValueError("Direct control is only available for TouchMemBench")
+    if args.backend != "direct" and getattr(args, "max_requests", None) is not None:
+        raise ValueError("--max-requests is for direct control only")
     if args.benchmark == "TouchMemBench":
         from tactalent.benchmarks.touchmembench import profile
 
-        if args.backend != "smoke" or args.reference or args.evaluation_case:
-            raise ValueError("TouchMemBench is smoke-only, without references or evaluation cases")
+        if args.backend not in ("smoke", "direct") or args.reference or args.evaluation_case:
+            raise ValueError("TouchMemBench supports smoke and direct without references or cases")
+        if args.backend == "direct":
+            from tactalent.benchmarks.touchmembench import direct
+
+            direct.contract(spec, args.max_requests)
+            if not getattr(args, "dry_run", False):
+                from .policy import responses_endpoint
+
+                responses_endpoint()
+                if not os.environ.get("ASTRA_API_KEY", "").strip():
+                    raise ValueError("Set ASTRA_API_KEY for direct control")
         if getattr(args, "icl_mode", None) == "vision":
-            raise ValueError("This smoke check requires all native tactile sensors")
+            raise ValueError("TouchMemBench requires all native tactile sensors")
         profile.check_installation(spec)
         protocol_sha256(spec)
     args.icl_mode = resolve_mode(spec, getattr(args, "icl_mode", None))
@@ -131,6 +145,7 @@ def run(args, spec, reference):
     started = time.monotonic()
     touchmem = spec["benchmark"] == "TouchMemBench"
     standalone = touchmem and spec["standalone_gym"]
+    is_direct = args.backend == "direct"
     result = {
         "status": "error",
         "benchmark": spec["benchmark"],
@@ -151,15 +166,28 @@ def run(args, spec, reference):
     try:
         if touchmem:
             result.update(formal_evaluation=False, api_calls=0, native_success=None)
-            if args.backend != "smoke" or reference is not None:
-                raise ValueError("Only smoke without a reference is supported for TouchMemBench")
+            if args.backend not in ("direct", "smoke") or reference is not None or evaluation_case:
+                raise ValueError("TouchMemBench requires smoke or direct without references or cases")
+        if is_direct:
+            from tactalent.benchmarks.touchmembench import direct
+
+            if not touchmem or icl_mode != resolve_mode(spec):
+                raise ValueError("Direct control requires native TouchMemBench inputs")
+            result.update(method="touchmem_direct_zero_shot", commands=0,
+                          **direct.contract(spec, args.max_requests))
         if standalone:
             from tactalent.benchmarks.touchmembench import blind, piano, profile
 
             gym = {profile.BLIND: blind, profile.PIANO: piano}[spec["task"]]
             app, task, observation = gym.create(output, spec, args.seed, args.kit_args)
             phase = "execution"
-            result.update(gym.probe(task, spec, observation, output, write))
+            if is_direct:
+                model = direct.DirectModel(spec, output, args.max_requests, space=task.action_space)
+                attach_usage_logger(model, output)
+                (output / "prompt.txt").write_text(model.prompt)
+                direct.drive_gym(task, gym, observation, model, output, result, write)
+            else:
+                result.update(gym.probe(task, spec, observation, output, write))
             return 0
         app, task = create(
             output, args.seed, "eval", args.kit_args, spec, evaluation_case=evaluation_case
@@ -209,6 +237,12 @@ def run(args, spec, reference):
         }
         if touchmem:
             runtime.update(diagnostics(task, spec))
+        if is_direct:
+            if native_limit != spec["native_action_limit"] or not math.isclose(
+                runtime["control_frequency_hz"], 60
+            ):
+                raise ValueError("Native action limit or control cadence changed")
+            runtime.update(direct.contract(spec, args.max_requests))
         if reference:
             runtime["demonstration_contract"] = reference["demonstration_contract"]
             runtime["predict_horizon"] = runtime["execute_horizon"] = validate_reference_horizon(
@@ -225,7 +259,8 @@ def run(args, spec, reference):
         phase = "execution"
         from .checkpoint import Checkpoints
 
-        checkpoints = Checkpoints(output, task)
+        if not is_direct:
+            checkpoints = Checkpoints(output, task)
         logical_step = 0
         if args.backend == "smoke":
             from PIL import Image
@@ -288,18 +323,24 @@ def run(args, spec, reference):
             from .policy import Model, ProxyHTTPS
             from roboicl.policy.action_feedback import TrackingGuard
 
-            urllib.request.install_opener(
-                urllib.request.build_opener(urllib.request.ProxyHandler({}), ProxyHTTPS())
-            )
-            if not os.environ.get("ASTRA_API_KEY"):
-                raise ValueError("Set ASTRA_API_KEY in the process environment")
-            model = Model(args.reference, output, icl_mode)
+            if is_direct:
+                model = direct.DirectModel(spec, output, args.max_requests, calibration=calibration)
+            else:
+                urllib.request.install_opener(
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}), ProxyHTTPS())
+                )
+                if not os.environ.get("ASTRA_API_KEY"):
+                    raise ValueError("Set ASTRA_API_KEY in the process environment")
+                model = Model(args.reference, output, icl_mode)
             attach_usage_logger(model, output)
             model.live_calibration = calibration
             model.update_native(state, images, 0, str(task.instruction), maximum)
             (output / "prompt.txt").write_text(model.prompt)
-            checkpoints.install(model)
+            if checkpoints is not None:
+                checkpoints.install(model)
             while not native_stopped(task, controller.last_result):
+                if is_direct and model.request_count >= model.max_requests:
+                    break
                 commands = model.get_action()
                 guard = TrackingGuard()
                 for i, command in enumerate(commands):
@@ -333,9 +374,13 @@ def run(args, spec, reference):
                         command,
                         tracking,
                     )
-                    model.ledger[-1]["native_execution"] = dict(
-                        controller.last_result, native_count=int(task.take_action_cnt)
-                    )
+                    if is_direct:
+                        result.update(commands=logical_step,
+                                      policy_physics_step_delta=int(task.step_count) - initial_physics_steps)
+                    else:
+                        model.ledger[-1]["native_execution"] = dict(
+                            controller.last_result, native_count=int(task.take_action_cnt)
+                        )
                     if not ok:
                         raise RuntimeError("Native qpos execution failed")
                     if native_stopped(task, controller.last_result):
@@ -359,22 +404,29 @@ def run(args, spec, reference):
                     ),
                 )
             model.finalize()
-            result.update(
-                status="success" if task.eval_success else "failed",
-                termination=(
-                    "native_success"
-                    if task.eval_success
-                    else (
-                        "native_horizon"
-                        if int(task.take_action_cnt) >= native_limit
-                        else "native_early_stop"
-                    )
-                ),
-                commands=logical_step,
-                formal_evaluation=True,
-            )
+            if is_direct:
+                result.update(direct.outcome(
+                    task.eval_success, native_stopped(task, controller.last_result),
+                    int(task.take_action_cnt) >= native_limit,
+                ))
+            else:
+                result.update(
+                    status="success" if task.eval_success else "failed",
+                    termination=(
+                        "native_success"
+                        if task.eval_success
+                        else (
+                            "native_horizon"
+                            if int(task.take_action_cnt) >= native_limit
+                            else "native_early_stop"
+                        )
+                    ),
+                    commands=logical_step,
+                    formal_evaluation=True,
+                )
+        if not touchmem:
+            result["native_success"] = bool(task.eval_success)
         result.update(
-            native_success=None if touchmem else bool(task.eval_success),
             native_steps=int(task.take_action_cnt),
             policy_native_action_delta=int(task.take_action_cnt) - initial_native_steps,
             policy_physics_step_delta=int(task.step_count) - initial_physics_steps,
@@ -403,6 +455,8 @@ def run(args, spec, reference):
         if checkpoints is not None:
             checkpoints.close(result["status"])
         if model is not None:
+            if is_direct:
+                result.update(api_calls=model.request_count, commands=model.step or 0)
             result.update(
                 decisions=model.turns,
                 reported_tokens=model.reported_tokens,
@@ -454,7 +508,8 @@ def main():
     p.add_argument("--seed", type=int, default=1000000)
     p.add_argument("--kit_args", default="")
     p.add_argument("--icl-mode", choices=(*ICL_MODES, "tactile_only"), help="Default: task sensor mode")
-    p.add_argument("--backend", choices=["live", "smoke"], default="live")
+    p.add_argument("--backend", choices=["live", "smoke", "direct"], default="live")
+    p.add_argument("--max-requests", type=int, help="Required for direct: hard cap including corrections")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--list", action="store_true")
     a = p.parse_args()
@@ -468,10 +523,16 @@ def main():
         return
     spec, reference = preflight(a)
     if a.dry_run:
+        extra = {}
+        if a.backend == "direct":
+            from tactalent.benchmarks.touchmembench import direct
+
+            extra = direct.contract(spec, a.max_requests)
         print(
             json.dumps(
                 {
                     "binding": spec,
+                    **extra,
                     "reference_validated": reference is not None,
                     "backend": a.backend,
                     "seed": a.seed,

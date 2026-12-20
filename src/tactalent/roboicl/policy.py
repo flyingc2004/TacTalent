@@ -37,7 +37,9 @@ _official_image_count = image_budget._observation_image_count
 
 
 def _native_panel_image_count(cameras, image_layout, *, name="cameras"):
-    if tuple(cameras) in (("head",), ("head", "wrist")) and image_layout == "triptych":
+    if image_layout == "triptych" and tuple(cameras) in (
+        ("head",), ("head", "wrist"), ("tactile_left", "tactile_right")
+    ):
         return 1
     return _official_image_count(cameras, image_layout, name=name)
 
@@ -58,28 +60,7 @@ class Model(official.Model):
         self.icl_mode = resolve_mode(self.spec, icl_mode)
         validate_reference_inputs(self.reference, self.spec, self.icl_mode)
         demos = validate_reference_demonstrations(self.reference, self.spec)
-        settings = json.loads((VENDOR / "configs/shared_harness.json").read_text())
-        settings.update(
-            json.loads((VENDOR / "configs/protocols/one_shot_j12_b12.json").read_text())[
-                "harness_overrides"
-            ]
-        )
-        settings.update(
-            predict_horizon=h,
-            execute_horizon=h,
-            feedback_cameras=list(self.cameras),
-            demo_cameras=list(self.cameras),
-            include_head_calibration=True,
-            live_anchor_count=demos["live_anchor_count"],
-        )
-        # One native sensor panel per observation; official image/history counts are retained.
-        harness = Path(output) / "harness.json"
-        harness.write_text(json.dumps(settings, indent=2))
-        os.environ["ASTRA_HARNESS_CONFIG"] = str(harness)
-        os.environ["ASTRA_REASONING_EFFORT"] = settings["reasoning_effort"]
-        os.environ["ASTRA_LOG_DIR"] = str(Path(output) / "traces")
-        os.environ.pop("ASTRA_DEMO_MANIFEST", None)
-        super().__init__({"model": "gpt-6-astra", "endpoint": responses_endpoint()})
+        self._configure(output, h, demos["live_anchor_count"])
         prompt = self.base_prompt
         prompt = prompt.replace(
             official.GRIPPER_GUIDANCE,
@@ -108,6 +89,31 @@ class Model(official.Model):
         self.prompt = self.base_prompt = prompt
         self.frozen_tools = self._tools()
         self.last_wire_response = None
+
+    def _configure(self, output, h, anchors, **overrides):
+        settings = json.loads((VENDOR / "configs/shared_harness.json").read_text())
+        settings.update(
+            json.loads((VENDOR / "configs/protocols/one_shot_j12_b12.json").read_text())[
+                "harness_overrides"
+            ]
+        )
+        settings.update(
+            predict_horizon=h,
+            execute_horizon=h,
+            feedback_cameras=list(official.CAMERAS),
+            demo_cameras=list(official.CAMERAS),
+            include_head_calibration=True,
+            live_anchor_count=anchors,
+        )
+        settings.update(overrides)
+        # One native sensor panel per observation; official image/history counts are retained.
+        harness = Path(output) / "harness.json"
+        harness.write_text(json.dumps(settings, indent=2))
+        os.environ["ASTRA_HARNESS_CONFIG"] = str(harness)
+        os.environ["ASTRA_REASONING_EFFORT"] = settings["reasoning_effort"]
+        os.environ["ASTRA_LOG_DIR"] = str(Path(output) / "traces")
+        os.environ.pop("ASTRA_DEMO_MANIFEST", None)
+        super().__init__({"model": "gpt-6-astra", "endpoint": responses_endpoint()})
 
     def _tools(self):
         result = super()._tools()
@@ -210,6 +216,9 @@ class Model(official.Model):
             + copy.deepcopy(self.reference["messages"])
             + [{"role": "user", "content": live_header}]
         )
+        self._start_dialogue()
+
+    def _start_dialogue(self):
         self.seen_call_ids.update(
             m["call_id"] for m in self.messages if m.get("type") == "function_call"
         )

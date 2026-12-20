@@ -29,6 +29,8 @@ TASKS = {
     BLIND: 14400,
     PIANO: 5400,
 }
+HORIZONS = {task: 5 for task in TASKS}
+HORIZONS.update(grasp_classify=4, bulb_tightening=10, tension_strap=10, blind_pick_balls=10)
 INSTRUCTION_FALLBACKS = {
     "weight_classify": "Place the light block on blue or the heavy block on yellow.",
     "grasp_classify": "Place the rough prism on orange or the smooth prism on green.",
@@ -57,7 +59,7 @@ def roots(task, env):
 
 def binding(task, variant=None):
     if variant is not None:
-        raise ValueError("TouchMem-Bench smoke does not support variants")
+        raise ValueError("TouchMem-Bench does not support variants")
     root, tacex = roots(task, os.environ)
     config = task if task in (*FORCE, *GYM_TASKS) else "gelsight"
     if task == MATCH:
